@@ -397,6 +397,7 @@ impl App {
         } else {
             match note.ntype.as_str() {
                 "text" => self.load_string(id, Kind::Html),
+                "code" if note.mime == trilium_core::edit::HANDWRITING_MIME => self.load_string(id, Kind::Unsupported("handwriting".into())),
                 "code" => self.load_string(id, Kind::Code),
                 "book" => (Kind::Collection, String::new(), 0),
                 "search" => {

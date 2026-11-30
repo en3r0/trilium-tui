@@ -149,7 +149,8 @@ impl Db {
             "SELECT type,mime,blobId FROM notes WHERE noteId=? AND isDeleted=0", [template_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
         let Some((ttype, tmime, _)) = tpl else { return Ok(()) };
         let own = self.note_content(note_id)?.unwrap_or_default();
-        if own.trim().is_empty() && is_string_note(&ttype, &tmime) {
+        // a handwriting template's content isn't copied (Trilium rewrites its links and pictures; this client can't)
+        if own.trim().is_empty() && is_string_note(&ttype, &tmime) && !crate::edit::is_handwriting(&ttype, &tmime) {
             if let Some(content) = self.note_content(template_id)?.filter(|c| !c.is_empty()) {
                 let blob = self.save_blob_for_note(note_id, content.as_bytes(), true)?;
                 let old: Option<String> = self.conn.query_row("SELECT blobId FROM notes WHERE noteId=?", [note_id], |r| r.get(0))?;
@@ -176,6 +177,8 @@ impl Db {
         for (kid, prefix, pos) in kids {
             let (title, ntype, mime, protected): (String, String, String, i64) = self.conn.query_row(
                 "SELECT title,type,mime,isProtected FROM notes WHERE noteId=? AND isDeleted=0", [&kid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            // handwriting notes of a template are left out (see apply_template)
+            if crate::edit::is_handwriting(&ntype, &mime) { continue; }
             // protected children are copied as plaintext and protected again below (the stored title is ciphertext)
             let title = if protected != 0 { self.key()?; self.decrypt_title(&title) } else { title };
             let content = self.note_content(&kid)?.unwrap_or_default();

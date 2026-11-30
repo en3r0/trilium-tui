@@ -65,7 +65,9 @@ pub struct MetaFile { pub format_version: i64, pub app_version: String, pub file
 pub struct ExportStats { pub notes: usize, pub attachments: usize }
 
 #[derive(Debug, Default)]
-pub struct ImportStats { pub notes: usize, pub attachments: usize, pub attributes: usize, pub clones: usize, pub root: Option<String> }
+pub struct ImportStats { pub notes: usize, pub attachments: usize, pub attributes: usize, pub clones: usize, pub root: Option<String>,
+    /// Handwriting notes (with what was below them) left out: only Trilium can import them.
+    pub skipped_handwriting: usize }
 
 #[derive(Debug, Default, Clone)]
 pub struct ImportOpts {
@@ -287,12 +289,10 @@ impl Exporter<'_> {
     fn rewrite_links(&self, content: &str, source: usize) -> String {
         static IMG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
         static ATT_IMG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-        static ATT_HREF: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
         static NOTE_HREF: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
         let img = IMG.get_or_init(|| Regex::new(r#"src="[^"]*api/images/([a-zA-Z0-9_]+)/[^"]*""#).unwrap());
         let att_img = ATT_IMG.get_or_init(|| Regex::new(r#"(src|data-image|data-favicon)="[^"]*api/attachments/([a-zA-Z0-9_]+)/image/[^"]*""#).unwrap());
-        let att_href = ATT_HREF.get_or_init(|| Regex::new(r##"href="[^"]*#root[^"]*attachmentId=([a-zA-Z0-9_]+)/?""##).unwrap());
-        let note_href = NOTE_HREF.get_or_init(|| Regex::new(r##"href="[^"]*#root[a-zA-Z0-9_/]*/([a-zA-Z0-9_]+)[^"]*""##).unwrap());
+        let note_href = NOTE_HREF.get_or_init(|| Regex::new(r##"href="[^"]*#root[a-zA-Z0-9_/]*/([a-zA-Z0-9_]+)([^"]*)""##).unwrap());
         let me = &self.arena[source];
         let find_att = |id: &str| me.attachments.iter().find(|a| a.attachment_id.as_deref() == Some(id)).map(|a| a.data_file_name.clone());
         let c = img.replace_all(content, |caps: &regex::Captures| {
@@ -301,8 +301,20 @@ impl Exporter<'_> {
             match self.target_url(id, source, None) { Some(u) => format!("src=\"{u}\""), None => caps[0].to_string() }
         });
         let c = att_img.replace_all(&c, |caps: &regex::Captures| match find_att(&caps[2]) { Some(u) => format!("{}=\"{}\"", &caps[1], u), None => caps[0].to_string() });
-        let c = att_href.replace_all(&c, |caps: &regex::Captures| match find_att(&caps[1]) { Some(u) => format!("href=\"{u}\""), None => caps[0].to_string() });
-        let c = note_href.replace_all(&c, |caps: &regex::Captures| match self.target_url(&caps[1], source, None) { Some(u) => format!("href=\"{u}\""), None => caps[0].to_string() });
+        // v0.108: the link-target parameters (`?block=`, `?page=`, ...) are kept after the file name.
+        let c = note_href.replace_all(&c, |caps: &regex::Captures| {
+            let suffix = &caps[2];
+            let url = match link_attachment_id(suffix) {
+                Some(aid) => match self.by_note.get(&caps[1]).map(|i| &self.arena[*i]) {
+                    // `getAttachmentTargetUrl`: the attachment's file, found through its owner (the last note of the path)
+                    Some(owner) => owner.attachments.iter().find(|a| a.attachment_id.as_deref() == Some(aid.as_str()))
+                        .and_then(|a| self.target_url(&caps[1], source, Some(&a.data_file_name))),
+                    None => find_att(&aid),
+                },
+                None => self.target_url(&caps[1], source, None),
+            };
+            match url { Some(u) => format!("href=\"{u}{}\"", archived_link_suffix(suffix, true)), None => caps[0].to_string() }
+        });
         c.into_owned()
     }
 
@@ -613,11 +625,14 @@ impl Importer<'_> {
             let m = caps.get(0).unwrap();
             out.push_str(&c[last..m.start()]);
             last = m.end();
-            let url = decode_uri_component(&caps[1]).trim().to_string();
-            if url.starts_with('#') || is_abs(&url) || url.starts_with("mailto:") { out.push_str(m.as_str()); continue; }
+            // the query and the fragment are not part of the file name (`splitLinkTarget`)
+            let raw = &caps[1];
+            let (path, suffix) = raw.find(['?', '#']).map_or((raw, ""), |i| raw.split_at(i));
+            let url = decode_uri_component(path).trim().to_string();
+            if raw.starts_with('#') || is_abs(&url) || url.starts_with("mailto:") { out.push_str(m.as_str()); continue; }
             match self.target_of(&url, file_path) {
-                Some((nid, Some((aid, _)))) => out.push_str(&format!("href=\"#root/{nid}?viewMode=attachments&attachmentId={aid}\"")),
-                Some((nid, None)) => out.push_str(&format!("href=\"#root/{nid}\"")),
+                Some((nid, Some((aid, _)))) => out.push_str(&format!("href=\"#root/{nid}?viewMode=attachments&attachmentId={aid}{}\"", link_target_parameters(suffix, true))),
+                Some((nid, None)) => out.push_str(&format!("href=\"#root/{nid}{}\"", archived_link_suffix(suffix, true))),
                 None => out.push_str(m.as_str()),
             }
         }
@@ -645,10 +660,17 @@ impl Importer<'_> {
             self.clones.push((old_id, parent.to_string(), meta.prefix.clone().filter(|p| !p.is_empty()), meta.note_position));
             return Ok(None);
         }
-        let id = self.new_id(&old_id);
         let title = meta.title.clone().unwrap_or_else(|| "Untitled".into());
         let ntype = meta.ntype.clone().filter(|t| KNOWN_TYPES.contains(&t.as_str())).unwrap_or_else(|| "text".into());
         let mime = meta.mime.clone().unwrap_or_else(|| "text/html".into());
+        // Trilium remaps the note ids inside a handwriting note and links them on import; this client can't,
+        // so the note (and what's below it) is left out and reported. It gets no id, so its clones are dropped too.
+        if crate::edit::is_handwriting(&ntype, &mime) {
+            fn count(m: &NoteMeta) -> usize { usize::from(m.is_clone != Some(true)) + m.children.iter().flatten().map(count).sum::<usize>() }
+            self.stats.skipped_handwriting += count(meta);
+            return Ok(None);
+        }
+        let id = self.new_id(&old_id);
         let file_path = meta.data_file_name.as_ref().map(|f| format!("{prefix_path}{f}"));
         let raw = file_path.as_ref().and_then(|p| self.files.get(p).cloned());
         let string_note = is_string_note(&ntype, &mime);
@@ -888,7 +910,7 @@ fn resolve_plain_links(imp: &mut Importer) -> Result<()> {
             let found = imp.id_map.get(&format!("file:{target}")).or_else(|| imp.id_map.get(&format!("dir:{target}"))).cloned();
             match found {
                 Some(tid) if &c[1] == "src" && image_ids.contains(&tid) => format!("src=\"api/images/{tid}/{}\"", encode_uri_component(&basename(&target))),
-                Some(tid) if &c[1] == "href" => format!("href=\"#root/{tid}\""),
+                Some(tid) if &c[1] == "href" => format!("href=\"#root/{tid}{}\"", archived_link_suffix(raw.find(['?', '#']).map_or("", |i| &raw[i..]), true)),
                 _ => c[0].to_string(),
             }
         }).into_owned();
@@ -1000,6 +1022,46 @@ fn read_dir(dir: &Path, rel: &str, out: &mut Vec<Entry>) -> Result<()> {
     Ok(())
 }
 
+/// `LINK_TARGET_PARAMS` of Trilium v0.108: the parts of a note a link can point at.
+const LINK_TARGET_PARAMS: [&str; 5] = ["block", "bookmark", "page", "annotation", "heading"];
+
+/// `readLinkTargetValues`: the link-target parameters of a link's query (and fragment, which is a
+/// bookmark), first non-empty value of each, in `LINK_TARGET_PARAMS` order.
+fn link_target_values(suffix: &str) -> Vec<(&'static str, String)> {
+    let text = suffix.replace("&amp;", "&");
+    let (query, frag) = text.split_once('#').map_or((text.as_str(), None), |(q, f)| (q, Some(f)));
+    let mut written: Vec<(String, String)> = vec![("bookmark".into(), frag.unwrap_or("").into())];
+    for p in query.strip_prefix('?').unwrap_or(query).split('&') {
+        let Some(i) = p.find('=').filter(|i| *i > 0) else { continue };
+        let (name, value) = (&p[..i], &p[i + 1..]);
+        match written.iter_mut().find(|(n, _)| n == name) {
+            Some((_, v)) if v.is_empty() => *v = value.into(),
+            Some(_) => {}
+            None => written.push((name.into(), value.into())),
+        }
+    }
+    LINK_TARGET_PARAMS.iter().filter_map(|n| written.iter().find(|(w, v)| w == n && !v.is_empty()).map(|(_, v)| (*n, v.clone()))).collect()
+}
+
+/// `getArchivedLinkSuffix`: `?a=1&amp;b=2` (in an HTML attribute) or `?a=1&b=2`, empty when none.
+fn archived_link_suffix(suffix: &str, attribute: bool) -> String {
+    let sep = if attribute { "&amp;" } else { "&" };
+    let p: Vec<String> = link_target_values(suffix).into_iter().map(|(n, v)| format!("{n}={v}")).collect();
+    if p.is_empty() { String::new() } else { format!("?{}", p.join(sep)) }
+}
+
+/// `getLinkTargetParameters`: the same parameters, each after the separator, for a query already begun.
+fn link_target_parameters(suffix: &str, attribute: bool) -> String {
+    let sep = if attribute { "&amp;" } else { "&" };
+    link_target_values(suffix).into_iter().map(|(n, v)| format!("{sep}{n}={v}")).collect()
+}
+
+/// `getLinkAttachmentId`: the attachment a link's query names.
+fn link_attachment_id(suffix: &str) -> Option<String> {
+    static A: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    A.get_or_init(|| Regex::new(r"[?&]attachmentId=([a-zA-Z0-9_]+)").unwrap()).captures(&suffix.replace("&amp;", "&")).map(|c| c[1].to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,6 +1159,92 @@ mod tests {
         assert!(page.contains("<h1 data-trilium-h1>Child A</h1>") && page.contains("../style.css"), "{page}");
         assert!(page.contains(r#"href="Child%20B.html""#) || page.contains("Child%20B.html"), "links point at files: {page}");
         assert!(!page.contains(&top), "no raw note paths survive: {page}");
+    }
+
+    #[test]
+    fn link_target_parameters_follow_trilium_0_108() {
+        assert_eq!(archived_link_suffix("?block=abc", true), "?block=abc");
+        assert_eq!(archived_link_suffix("?viewMode=attachments&amp;attachmentId=x&amp;page=3", true), "?page=3");
+        assert_eq!(archived_link_suffix("?heading=h&block=b#anchor", false), "?block=b&bookmark=anchor&heading=h", "Trilium's order, fragment = bookmark");
+        assert_eq!(archived_link_suffix("?block=&block=second&x=1", true), "?block=second", "first non-empty value, unknown params dropped");
+        assert_eq!(archived_link_suffix("", true), "");
+        assert_eq!(link_target_parameters("?page=2&bookmark=b", true), "&amp;bookmark=b&amp;page=2");
+        assert_eq!(link_attachment_id("?viewMode=attachments&amp;attachmentId=abc_1"), Some("abc_1".into()));
+    }
+
+    #[test]
+    fn links_to_another_notes_attachment_point_at_its_file() {
+        let (_d, db) = fixture();
+        let top = db.create_note("root", "Top", "text", "text/html", "").unwrap();
+        let owner = db.create_note(&top, "Owner", "text", "text/html", "<p>o</p>").unwrap();
+        let aid = db.add_attachment(&owner, "doc.pdf", "application/pdf", "file", b"%PDF-1.4").unwrap();
+        let linker = db.create_note(&top, "Linker", "text", "text/html", "").unwrap();
+        db.set_note_content(&linker, &format!(r##"<p><a class="reference-link" href="#root/{top}/{owner}?viewMode=attachments&amp;attachmentId={aid}&amp;page=3">doc</a></p>"##)).unwrap();
+        let mut buf = Cursor::new(vec![]);
+        db.export_zip(&top, &mut buf).unwrap();
+        let entries = read_zip(Cursor::new(buf.into_inner())).unwrap();
+        let page = String::from_utf8(entries.iter().find(|e| e.path.ends_with("Linker.html")).unwrap().data.clone()).unwrap();
+        assert!(!page.contains("#root/"), "no raw note path left: {page}");
+        let href = Regex::new(r#"href="([^"]*doc[^"]*)""#).unwrap().captures(&page).map(|c| c[1].to_string()).unwrap_or_default();
+        assert!(href.ends_with(".pdf?page=3") && entries.iter().any(|e| e.path.ends_with(href.trim_end_matches("?page=3"))), "{href} / {page}");
+        let dest = db.create_note("root", "Dest", "text", "text/html", "").unwrap();
+        db.import_entries(entries, &dest, &ImportOpts::default()).unwrap();
+        let top2 = find(&db, "Top", &dest);
+        let (o2, l2) = (find(&db, "Owner", &top2), find(&db, "Linker", &top2));
+        let a2 = db.attachments(&o2).unwrap()[0].id.clone();
+        let body = db.note_content(&l2).unwrap().unwrap();
+        assert!(body.contains(&format!("#root/{o2}?viewMode=attachments&attachmentId={a2}&amp;page=3")), "{body}");
+    }
+
+    #[test]
+    fn plain_folder_import_keeps_heading_links_and_handwriting_is_refused() {
+        let (_d, db) = fixture();
+        let entries = vec![
+            Entry { path: "Target.html".into(), data: b"<h2 id=\"b1\">S</h2>".to_vec(), is_dir: false },
+            Entry { path: "Linker.html".into(), data: br#"<p><a href="Target.html?block=b1">s</a></p>"#.to_vec(), is_dir: false },
+        ];
+        let dest = db.create_note("root", "Dest", "text", "text/html", "").unwrap();
+        db.import_entries(entries, &dest, &ImportOpts::default()).unwrap();
+        let m = Model::load(&db).unwrap();
+        let ids: Vec<String> = m.children[&dest].iter().map(|b| b.note_id.clone()).collect();
+        let t = ids.iter().find(|i| m.title_of(i) == "Target").unwrap();
+        let l = ids.iter().find(|i| m.title_of(i) == "Linker").unwrap();
+        let body = db.note_content(l).unwrap().unwrap();
+        assert!(body.contains(&format!(r##"href="#root/{t}?block=b1""##)), "{body}");
+        // handwriting notes are left out (with their subtree and clones); the rest of the archive imports
+        let meta = format!(r#"{{"formatVersion":2,"appVersion":"0.108.0","files":[
+            {{"isClone":false,"noteId":"hw1","notePath":["hw1"],"title":"Ink","notePosition":10,"prefix":null,"isExpanded":false,"type":"code","mime":"{hw}","attributes":[],"format":"html","dataFileName":"Ink.json","attachments":[],
+              "children":[{{"isClone":false,"noteId":"under1","notePath":["hw1","under1"],"title":"Under","notePosition":10,"prefix":null,"isExpanded":false,"type":"text","mime":"text/html","attributes":[],"format":"html","dataFileName":"Under.html","attachments":[]}}]}},
+            {{"isClone":false,"noteId":"keep1","notePath":["keep1"],"title":"Keep","notePosition":20,"prefix":null,"isExpanded":false,"type":"text","mime":"text/html","attributes":[],"format":"html","dataFileName":"Keep.html","attachments":[],
+              "children":[{{"isClone":true,"noteId":"hw1","notePath":["keep1","hw1"],"title":"Ink","notePosition":10,"prefix":null,"isExpanded":false,"type":"code","mime":"{hw}","attributes":[]}}]}}]}}"#, hw = crate::edit::HANDWRITING_MIME);
+        let entries = vec![Entry { path: "!!!meta.json".into(), data: meta.into_bytes(), is_dir: false }, Entry { path: "Ink.json".into(), data: b"{}".to_vec(), is_dir: false },
+            Entry { path: "Ink/Under.html".into(), data: b"<p>u</p>".to_vec(), is_dir: false }, Entry { path: "Keep.html".into(), data: b"<p>k</p>".to_vec(), is_dir: false }];
+        let dest2 = db.create_note("root", "Dest2", "text", "text/html", "").unwrap();
+        let st = db.import_entries(entries, &dest2, &ImportOpts::default()).unwrap();
+        assert_eq!((st.notes, st.skipped_handwriting, st.clones), (1, 2, 0), "{st:?}");
+        let keep = find(&db, "Keep", &dest2);
+        assert_eq!(db.note_content(&keep).unwrap().unwrap(), "<p>k</p>");
+        assert!(Model::load(&db).unwrap().children.get(&keep).is_none_or(|c| c.is_empty()), "the clone of the left-out note is dropped");
+    }
+
+    #[test]
+    fn heading_links_survive_zip_export_and_import() {
+        let (_d, db) = fixture();
+        let top = db.create_note("root", "Top", "text", "text/html", "").unwrap();
+        let target = db.create_note(&top, "Target", "text", "text/html", "<h2 id=\"blk1\">Setup</h2><p>x</p>").unwrap();
+        let linker = db.create_note(&top, "Linker", "text", "text/html", "").unwrap();
+        db.set_note_content(&linker, &format!(r##"<p><a href="#root/{top}/{target}?block=blk1">to setup</a> <a href="#root/{target}">whole</a></p>"##)).unwrap();
+        let mut buf = Cursor::new(vec![]);
+        db.export_zip(&top, &mut buf).unwrap();
+        let entries = read_zip(Cursor::new(buf.into_inner())).unwrap();
+        let page = String::from_utf8(entries.iter().find(|e| e.path.ends_with("Linker.html")).unwrap().data.clone()).unwrap();
+        assert!(page.contains(r#"href="Target.html?block=blk1""#) && page.contains(r#"href="Target.html""#), "{page}");
+        let dest = db.create_note("root", "Dest", "text", "text/html", "").unwrap();
+        db.import_entries(entries, &dest, &ImportOpts::default()).unwrap();
+        let top2 = find(&db, "Top", &dest);
+        let (t2, l2) = (find(&db, "Target", &top2), find(&db, "Linker", &top2));
+        let body = db.note_content(&l2).unwrap().unwrap();
+        assert!(body.contains(&format!(r##"href="#root/{t2}?block=blk1""##)) && body.contains(&format!(r##"href="#root/{t2}""##)), "{body}");
     }
 
     #[test]

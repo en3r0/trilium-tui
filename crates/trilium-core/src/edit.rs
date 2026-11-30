@@ -11,6 +11,13 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).unwrap())
 }
 
+/// MIME of a handwriting note (a `code` note, Trilium v0.108). Its JSON holds text boxes whose links
+/// Trilium turns into relations on save, so this client never writes one.
+pub const HANDWRITING_MIME: &str = "application/vnd.triliumnotes.handwriting+json";
+
+/// Trilium's `isHandwritingNote`.
+pub fn is_handwriting(ntype: &str, mime: &str) -> bool { ntype == "code" && mime == HANDWRITING_MIME }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FoundLink { name: &'static str, value: String }
 
@@ -115,6 +122,7 @@ impl Db {
         let (ntype, mime, _t, protected, old_blob, _c) = self.note_row(note_id)?;
         if protected != 0 { self.key()?; }
         if ntype == "file" || ntype == "image" { bail!("{ntype} notes hold binary data; replace them with set_note_bytes"); }
+        if is_handwriting(&ntype, &mime) { bail!("handwriting notes can only be edited in Trilium"); }
         let is_md = ntype == "code" && matches!(mime.as_str(), "text/markdown" | "text/x-markdown" | "text/x-gfm");
         let current = self.note_content(note_id)?.unwrap_or_default();
         if current == content && !(ntype == "text" && normalize_links(content) != content) { return Ok(()); }
@@ -156,7 +164,8 @@ impl Db {
 
     /// Replace a note's content with raw bytes (image / file notes). No revision is taken (those types are versioned separately).
     pub fn set_note_bytes(&self, note_id: &str, bytes: &[u8]) -> Result<()> {
-        let (_t, _m, _ti, protected, old_blob, _c) = self.note_row(note_id)?;
+        let (ntype, mime, _ti, protected, old_blob, _c) = self.note_row(note_id)?;
+        if is_handwriting(&ntype, &mime) { bail!("handwriting notes can only be edited in Trilium"); }
         if protected != 0 { self.key()?; }
         let tx = self.begin()?;
         let new_blob = self.save_blob_for(protected != 0, bytes, false)?;
@@ -177,17 +186,26 @@ impl Db {
         static MD_IMG: OnceLock<Regex> = OnceLock::new();
         static MD_INT: OnceLock<Regex> = OnceLock::new();
         static MD_WIKI: OnceLock<Regex> = OnceLock::new();
+        static EMBED: OnceLock<Regex> = OnceLock::new();
+        static EMBED_ID: OnceLock<Regex> = OnceLock::new();
         let mut found: Vec<FoundLink> = Vec::new();
         let out = if markdown {
             for c in re(&MD_IMG, r"api/images/([a-zA-Z0-9_]+)/").captures_iter(content) { found.push(FoundLink { name: "imageLink", value: c[1].into() }); }
             for c in re(&MD_INT, r"#root[a-zA-Z0-9_/]*/([a-zA-Z0-9_]+)").captures_iter(content) { found.push(FoundLink { name: "internalLink", value: c[1].into() }); }
-            for c in re(&MD_WIKI, r"\[\[([a-zA-Z0-9_]+)\]\]").captures_iter(content) { found.push(FoundLink { name: "internalLink", value: c[1].into() }); }
+            for c in re(&MD_WIKI, r"\[\[([a-zA-Z0-9_]+)(?:\?[^\[\]]*)?\]\]").captures_iter(content) { found.push(FoundLink { name: "internalLink", value: c[1].into() }); }
+            find_markdown_embed_links(content, &mut found);
             content.to_string()
         } else {
             for c in re(&IMG, r#"src="[^"]*api/images/([a-zA-Z0-9_]+)/"#).captures_iter(content) { found.push(FoundLink { name: "imageLink", value: c[1].into() }); }
             for c in re(&INT, r#"href="[^"]*#root[a-zA-Z0-9_/]*/([a-zA-Z0-9_]+)/?(?:\?[^"]*)?""#).captures_iter(content) { found.push(FoundLink { name: "internalLink", value: c[1].into() }); }
             for c in re(&INC, r#"<(?:figure|section) class="include-note[^>]+data-note-id="([a-zA-Z0-9_]+)"[^>]*>"#).captures_iter(content) { found.push(FoundLink { name: "includeNoteLink", value: c[1].into() }); }
-            normalize_links(content)
+            // Content embeds of the kinds added in v0.107 (`data-trilium-embed`), attributes in any order.
+            for m in re(&EMBED, r#"<section[^>]*\sdata-trilium-embed="[^>]*>"#).find_iter(content) {
+                if let Some(c) = re(&EMBED_ID, r#"\sdata-note-id="([a-zA-Z0-9_]+)""#).captures(m.as_str()) { found.push(FoundLink { name: "includeNoteLink", value: c[1].into() }); }
+            }
+            let out = normalize_links(content);
+            self.save_bookmarks(note_id, &out)?;
+            out
         };
         let existing: Vec<(String, String, String)> = {
             let mut st = self.conn.prepare(
@@ -206,6 +224,22 @@ impl Db {
             if !found.iter().any(|f| f.name == name && f.value == value) { self.mark_deleted("attributes", "attributeId", &id, None)?; }
         }
         Ok(out)
+    }
+
+    /// `saveBookmarks`: one `internalBookmark` label per bookmark anchor (`<a id="...">` without href).
+    fn save_bookmarks(&self, note_id: &str, content: &str) -> Result<()> {
+        let found = find_bookmarks(content);
+        let existing: Vec<(String, String)> = {
+            let mut st = self.conn.prepare("SELECT attributeId,value FROM attributes WHERE noteId=? AND type='label' AND name='internalBookmark' AND isDeleted=0")?;
+            st.query_map([note_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for b in &found {
+            if !existing.iter().any(|(_, v)| v == b) { self.add_attribute(note_id, "label", "internalBookmark", b, false)?; }
+        }
+        for (id, v) in &existing {
+            if !found.contains(v) { self.mark_deleted("attributes", "attributeId", id, None)?; }
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ attributes
@@ -400,6 +434,9 @@ impl Db {
         let mut stack = vec![note_id.to_string()];
         while let Some(n) = stack.pop() {
             if mapping.contains_key(&n) { continue; }
+            // Trilium rewrites a duplicated handwriting note's links and copies its pictures; this client can't
+            let (t, m): (String, String) = self.conn.query_row("SELECT type,mime FROM notes WHERE noteId=?", [&n], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if is_handwriting(&t, &m) { bail!("this subtree holds a handwriting note; duplicate it in Trilium"); }
             mapping.insert(n.clone(), new_entity_id());
             if with_children {
                 let mut st = self.conn.prepare("SELECT noteId FROM branches WHERE parentNoteId=? AND +isDeleted=0")?;
@@ -563,6 +600,36 @@ impl Db {
     }
 }
 
+/// `findBookmarks`: ids of `<a id="...">` anchors that have no href, first occurrence order, no duplicates.
+fn find_bookmarks(content: &str) -> Vec<String> {
+    static B: OnceLock<Regex> = OnceLock::new();
+    let mut out: Vec<String> = Vec::new();
+    for c in re(&B, r#"<a\s+id="([^"]+)"[^>]*>(?:</a>)?"#).captures_iter(content) {
+        if c[0].contains("href=") { continue; }
+        if !out.iter().any(|x| x == &c[1]) { out.push(c[1].to_string()); }
+    }
+    out
+}
+
+/// `findMarkdownEmbedLinks` (v0.108): the notes a Markdown note embeds, read from the note as it
+/// renders, so an embed inside a code fence links nothing.
+fn find_markdown_embed_links(content: &str, found: &mut Vec<FoundLink>) {
+    if !content.to_ascii_lowercase().contains("data-note-id") { return; }
+    // the Markdown renderer is quadratic in quote/list nesting; no real note has a nesting prefix this long
+    let nesting = |l: &str| l.chars().take_while(|c| matches!(c, '>' | '-' | '*' | '+' | '.' | ')') || c.is_ascii_digit() || c.is_whitespace()).count();
+    if content.lines().any(|l| nesting(l) > 256) { return; }
+    let html = crate::htmltree::sanitize_html(&crate::mdhtml::md_to_html(content, "", false));
+    let nodes = crate::htmltree::parse(&html);
+    let mut els = Vec::new();
+    crate::htmltree::find_all_els(&nodes, &|e| e.has_class("include-note"), &mut els);
+    for e in els {
+        if e.attr_dec("data-attachment-id").is_some_and(|v| !v.is_empty()) { continue; }
+        if let Some(id) = e.attr_dec("data-note-id").filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+            found.push(FoundLink { name: "includeNoteLink", value: id });
+        }
+    }
+}
+
 /// Absolute server references are stripped so links work across instances (`findInternalLinks`
 /// and `findImageLinks` do this to every saved text note).
 pub fn normalize_links(content: &str) -> String {
@@ -594,6 +661,73 @@ mod tests {
     fn children(db: &Db, parent: &str) -> Vec<String> {
         let m = Model::load(db).unwrap();
         m.children.get(parent).map(|c| c.iter().map(|b| m.title_of(&b.note_id).to_string()).collect()).unwrap_or_default()
+    }
+
+    fn relations(db: &Db, note: &str) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = db.conn.prepare("SELECT name,value FROM attributes WHERE noteId=? AND isDeleted=0 AND name IN ('internalLink','includeNoteLink','internalBookmark') ORDER BY name,value").unwrap()
+            .query_map([note], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn save_links_matches_trilium_0_108() {
+        let (_d, db) = fixture();
+        let t = db.create_note("root", "T", "text", "text/html", "").unwrap();
+        let n = db.create_note("root", "N", "text", "text/html", "").unwrap();
+        // heading link, v0.107 content embed (attributes in any order), bookmarks (an <a id> with href is a link, not a bookmark)
+        db.set_note_content(&n, &format!(r##"<p><a href="#root/{t}?block=abc">h</a><a id="mark1"></a><a id="mark1"></a><a id="x" href="#root/{t}">l</a></p><section data-note-id="{t}" class="foo" data-trilium-embed="excerpt"><p>e</p></section>"##)).unwrap();
+        assert_eq!(relations(&db, &n), vec![("includeNoteLink".into(), t.clone()), ("internalBookmark".into(), "mark1".into()), ("internalLink".into(), t.clone())]);
+        let label_id = |db: &Db| -> String { db.conn.query_row("SELECT attributeId FROM attributes WHERE noteId=? AND name='internalBookmark' AND isDeleted=0", [&n], |r| r.get(0)).unwrap() };
+        let before = label_id(&db);
+        db.set_note_content(&n, r#"<p>changed text</p><p><a id="mark1"></a></p>"#).unwrap();
+        assert_eq!(label_id(&db), before, "an unchanged bookmark keeps its label");
+        db.set_note_content(&n, "<p>gone</p>").unwrap();
+        assert!(relations(&db, &n).is_empty(), "stale bookmark labels and relations are removed");
+        assert_hashes_ok(&db);
+        // Markdown: [[id?query]] wiki-links and embeds outside code fences
+        let m = db.create_note("root", "M", "code", "text/markdown", "").unwrap();
+        db.set_note_content(&m, &format!("see [[{t}?block=abc]]\n\n<section class=\"include-note\" data-note-id=\"{n}\"></section>\n\n```\n<section class=\"include-note\" data-note-id=\"{m}\"></section>\n```\n")).unwrap();
+        assert_eq!(relations(&db, &m), vec![("includeNoteLink".into(), n.clone()), ("internalLink".into(), t.clone())]);
+        // an empty data-attachment-id is still a note embed (`isNoteEmbed`); an indented-code embed is not
+        db.set_note_content(&m, &format!("<section class=\"include-note\" data-note-id=\"{t}\" data-attachment-id=\"\"></section>\n\npara\n\n    <section class=\"include-note\" data-note-id=\"{n}\"></section>\n")).unwrap();
+        assert_eq!(relations(&db, &m), vec![("includeNoteLink".into(), t.clone())]);
+        // hostile nesting is skipped quickly instead of hanging the UI
+        for hostile in ["> ", "- > ", "- ", ">- ", "1. "] {
+            let start = std::time::Instant::now();
+            db.set_note_content(&m, &format!("{}x data-note-id", hostile.repeat(20_000))).unwrap();
+            assert!(start.elapsed() < std::time::Duration::from_secs(1), "{hostile:?}");
+        }
+    }
+
+    #[test]
+    fn handwriting_notes_are_never_written() {
+        let (_d, db) = fixture();
+        assert!(db.create_note("root", "Ink", "code", HANDWRITING_MIME, "{}").is_err(), "can't be created here");
+        // as if synced from the server
+        let h = db.create_note("root", "Ink", "code", "application/json", "{}").unwrap();
+        db.conn.execute("UPDATE notes SET mime=? WHERE noteId=?", params![HANDWRITING_MIME, h]).unwrap();
+        assert!(db.set_note_content(&h, "{\"x\":1}").is_err());
+        assert!(db.set_note_bytes(&h, b"{}").is_err());
+        assert!(db.duplicate_subtree(&h, "root", false).is_err());
+        let parent = db.create_note("root", "Holder", "text", "text/html", "<p>p</p>").unwrap();
+        db.clone_note(&h, &parent, None).unwrap();
+        assert!(db.duplicate_subtree(&parent, "root", true).is_err(), "nor a subtree holding one");
+        let notes = |db: &Db| -> i64 { db.conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap() };
+        let n0 = notes(&db);
+        assert!(db.duplicate_subtree(&parent, "root", true).is_err());
+        assert_eq!(notes(&db), n0, "a refused duplicate leaves nothing behind");
+        // templates never fail note creation: handwriting content and children are left out
+        let fresh = db.create_note("root", "Fresh", "code", "application/json", "").unwrap();
+        db.apply_template(&fresh, &h).unwrap();
+        assert_eq!(db.note_content(&fresh).unwrap().unwrap_or_default(), "", "handwriting template content isn't copied");
+        let target = db.create_note("root", "Fresh2", "text", "text/html", "").unwrap();
+        db.apply_template(&target, &parent).unwrap();
+        assert_eq!(db.note_content(&target).unwrap().unwrap(), "<p>p</p>");
+        assert!(children(&db, &target).is_empty(), "the handwriting child is left out");
+        assert_eq!(db.note_content(&h).unwrap().unwrap(), "{}");
+        // a file note with that mime is not a handwriting note (Trilium checks the type too)
+        assert!(!is_handwriting("file", HANDWRITING_MIME));
     }
 
     #[test]

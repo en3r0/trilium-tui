@@ -307,10 +307,17 @@ impl App {
                         self.reload();
                         match self.append_line(&id, text.trim()) {
                             Ok(()) => { let cur = self.view.as_ref().map(|v| v.id.clone()); self.changed(cur.as_deref()); self.status = format!("added to '{}'", self.model.title_of(&id)); }
-                            Err(e) => self.fail("append", e),
+                            Err(e) => {
+                                let kept = self.save_recovery(&id, text.trim()).map(|p| format!(" (text kept in {})", p.display())).unwrap_or_default();
+                                self.status = format!("append: {e:#}{kept}");
+                            }
                         }
                     }
-                    Err(e) => self.status = format!("today's note: {e}"),
+                    Err(e) => {
+                        // the typed line must not be lost when today's note can't be made
+                        let kept = self.save_recovery("today", text.trim()).map(|p| format!(" (text kept in {})", p.display())).unwrap_or_default();
+                        self.status = format!("today's note: {e}{kept}");
+                    }
                 }
             }
             k @ (PromptKind::NewCard { .. } | PromptKind::NewEvent { .. }) => self.create_collection_item(&k, &text),
@@ -352,7 +359,8 @@ impl App {
                     Ok(st) => {
                         if let Some(b) = self.rows.iter().find(|r| r.note_id == parent).map(|r| r.branch_id.clone()) { self.expanded.insert(b); }
                         self.changed(st.root.as_deref());
-                        self.status = format!("imported {} notes, {} attachments", st.notes, st.attachments);
+                        self.status = format!("imported {} notes, {} attachments{}", st.notes, st.attachments,
+                            if st.skipped_handwriting > 0 { format!("; left out {} note(s) in or under handwriting notes (import those in Trilium)", st.skipped_handwriting) } else { String::new() });
                     }
                     Err(e) => self.status = format!("import failed: {e:#}"),
                 }
@@ -508,6 +516,7 @@ impl App {
     fn editable_id(&mut self) -> Option<String> {
         let v = self.view.as_ref()?;
         if self.model.notes.get(&v.id).is_some_and(|n| n.ntype == "file") { self.status = "file notes are read-only here (the bytes must stay exact)".into(); return None; }
+        if self.model.notes.get(&v.id).is_some_and(|n| trilium_core::edit::is_handwriting(&n.ntype, &n.mime)) { self.status = "handwriting notes are read-only here; edit them in Trilium (press o)".into(); return None; }
         match v.kind {
             Kind::Html | Kind::Code | Kind::Unsupported(_) => Some(v.id.clone()),
             Kind::Protected => { self.status = "this note is locked; unlock protected notes first (command palette)".into(); None }

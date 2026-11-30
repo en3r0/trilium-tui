@@ -72,6 +72,8 @@ impl Db {
         if (rprotected != 0) != note_protected { bail!("this revision was taken while the note was {}; protect or unprotect the note to match first", if rprotected != 0 { "protected" } else { "not protected" }); }
         if note_protected { self.key()?; }
         if rtype == "file" || rtype == "image" { bail!("restoring {rtype} revisions isn't supported (binary content would be corrupted)"); }
+        let (cur_type, cur_mime): (String, String) = self.conn.query_row("SELECT type,mime FROM notes WHERE noteId=?", [&note_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if crate::edit::is_handwriting(&rtype, &rmime) || crate::edit::is_handwriting(&cur_type, &cur_mime) { bail!("handwriting notes can only be restored in Trilium"); }
         let tx = self.begin()?;
         self.save_revision(&note_id, "", "restore")?;
         let old: Vec<String> = {

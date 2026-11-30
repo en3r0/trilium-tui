@@ -1446,6 +1446,15 @@ pub fn word_forward(doc: &Doc, c: Cursor) -> Cursor {
 mod tests {
     use super::*;
 
+    #[test]
+    fn collapsed_headings_keep_their_state_when_edited() {
+        let h = r#"<h2 data-trilium-collapsed="true" id="blk1">Head</h2><p>body</p>"#;
+        assert!(unsupported_reason(h).is_none());
+        let mut d = Doc::parse(h);
+        d.insert_text(Cursor { block: 0, off: 4 }, "!");
+        assert_eq!(d.html(), r#"<h2 data-trilium-collapsed="true" id="blk1">Head!</h2><p>body</p>"#);
+    }
+
     fn doc(h: &str) -> Doc { Doc::parse(h) }
     fn at(block: usize, off: usize) -> Cursor { Cursor { block, off } }
 

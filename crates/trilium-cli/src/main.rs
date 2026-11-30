@@ -423,8 +423,9 @@ fn run(cli: &Cli, path: &PathBuf) -> Result<bool> {
         Cmd::Import { path: src, parent, format, keep_sources } => {
             let db = open_db(path)?;
             let st = db.import_path(src, parent, &trilium_core::transfer::ImportOpts { format: format.clone(), keep_sources: *keep_sources, ..Default::default() })?;
-            print(cli.json, &json!({"notes": st.notes, "attachments": st.attachments, "attributes": st.attributes, "clones": st.clones, "root": st.root}),
-                || format!("imported {} notes, {} attachments, {} attributes, {} clones{}", st.notes, st.attachments, st.attributes, st.clones, st.root.as_ref().map(|r| format!(" (first: {r})")).unwrap_or_default()));
+            print(cli.json, &json!({"notes": st.notes, "attachments": st.attachments, "attributes": st.attributes, "clones": st.clones, "root": st.root, "skippedHandwriting": st.skipped_handwriting}),
+                || format!("imported {} notes, {} attachments, {} attributes, {} clones{}{}", st.notes, st.attachments, st.attributes, st.clones, st.root.as_ref().map(|r| format!(" (first: {r})")).unwrap_or_default(),
+                    if st.skipped_handwriting > 0 { format!("; left out {} note(s) in or under handwriting notes (import those in Trilium)", st.skipped_handwriting) } else { String::new() }));
             Ok(true)
         }
         Cmd::Clone { note, parent } => { let b = open_db(path)?.clone_note(note, parent, None)?; print(cli.json, &json!({"branch": b}), || b.clone()); Ok(true) }

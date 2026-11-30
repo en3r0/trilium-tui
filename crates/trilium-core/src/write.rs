@@ -127,6 +127,7 @@ impl Db {
     /// creation-time behaviour as the web app: `child:` attribute inheritance (which can attach a
     /// template) and re-sorting of `#sorted` parents. Returns the new noteId.
     pub fn create_note(&self, parent_id: &str, title: &str, ntype: &str, mime: &str, content: &str) -> Result<String> {
+        if crate::edit::is_handwriting(ntype, mime) { anyhow::bail!("handwriting notes can only be created in Trilium"); }
         let tx = self.begin()?;
         let note_id = self.insert_note_raw(parent_id, title, ntype, mime, content, None, None)?;
         self.copy_child_attributes_pub(parent_id, &note_id, ntype)?;
