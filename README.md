@@ -122,6 +122,19 @@ trilium-cli search '#todo' --json | jq '.[].title'
 
 `trilium-cli --help` lists every command; completions for bash, zsh and fish are installed by `install.sh`.
 
+## What's new
+
+**2026-11-30: Trilium v0.108.0 support**
+
+- **Sync:** v0.108.0 keeps sync protocol 41 and database version 242, so sync works unchanged. It was checked against a real v0.108.0 server: pull, push of every kind of change, a second fresh copy and the content hash check.
+- **Links stay in step with Trilium:** saving a note now keeps the same links Trilium would: notes embedded with v0.107's embeds, bookmark anchors in text notes, and `[[note?…]]` links and embedded notes in Markdown notes. For the same content, trilium-tui now records exactly the links the real server does.
+- **Links to a heading** (`?block=`, `?bookmark=`, `?page=` …) survive ZIP export and import in both directions, also for plain folder archives. Links to another note's attachment point at its file again in exports.
+- **Handwriting notes** (new in v0.108.0) are read-only: they show their source, press `o` to open them in the browser. Editing or duplicating them is refused, imports leave them out and say how many, and templates are applied without them.
+- **Collapsed headings** stay collapsed when you edit the note here.
+- **Quick append** to today's note keeps your text in `lost-edits/` if today's note can't be created.
+
+**2026-11-09: Trilium v0.107.0 support** (sync protocol 41, database version 242; the in-app help notes that became virtual are removed from the local copy).
+
 ## Questions you might have
 
 **Does it replace the Trilium server?** No. It is a client, like the desktop app. Run a server if you want sync between devices.
