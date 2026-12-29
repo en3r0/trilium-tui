@@ -29,7 +29,7 @@ body:
     attributes:
       label: trilium-tui version
       description: Output of `trilium-cli --version`
-      placeholder: trilium-cli 0.1.0
+      placeholder: trilium-cli 0.1.1
     validations:
       required: true
   - type: dropdown
