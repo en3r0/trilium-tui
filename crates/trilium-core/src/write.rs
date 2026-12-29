@@ -193,7 +193,7 @@ impl Db {
         let has: Option<i64> = self.conn.query_row(
             &format!("SELECT 1 FROM notes WHERE noteId {P} UNION ALL SELECT 1 FROM entity_changes WHERE entityId {P} LIMIT 1"), [], |r| r.get(0)).optional()?;
         if has.is_none() { return Ok(0); }
-        let tx = self.begin()?;
+        let tx = self.begin_mirroring()?;
         let n: i64 = self.conn.query_row(&format!("SELECT COUNT(*) FROM notes WHERE noteId {P}"), [], |r| r.get(0))?;
         self.conn.execute_batch(&format!("
             DELETE FROM entity_changes WHERE entityName='branches' AND entityId IN (SELECT branchId FROM branches WHERE noteId {P} OR parentNoteId {P});
@@ -222,7 +222,7 @@ impl Db {
             st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         if orphans.is_empty() { return Ok(0); }
-        let tx = self.begin()?;
+        let tx = self.begin_mirroring()?;
         for b in &orphans { self.drop_blob_if_unused(b)?; }
         tx.commit()?;
         let _ = self.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));

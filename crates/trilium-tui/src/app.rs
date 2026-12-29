@@ -173,6 +173,8 @@ pub struct App {
     /// when the running sync started / the last successful one finished / the last one that moved changes
     pub sync_since: Instant,
     pub sync_last_ok: Option<Instant>,
+    /// why the last sync sent nothing (the server is newer than this build)
+    sync_read_only: Option<String>,
     pub sync_changed: Option<Instant>,
     /// local edits made since the last finished sync
     pub sync_dirty: std::cell::Cell<bool>,
@@ -234,7 +236,7 @@ impl App {
             db, model, keymap: Keymap::load(), rows: vec![], sel: 0, tree_scroll: 0,
             expanded: HashSet::new(), show_archived: false, hoisted: ROOT.into(), focus: Focus::Tree,
             overlay: Overlay::None, history: vec![], hist_idx: 0, view: None, status: String::new(),
-            sync: SyncState::Off, sync_since: Instant::now(), sync_last_ok: None, sync_changed: None, sync_dirty: Default::default(), sync_trigger: None, server_url, quit: false, tree_height: 20, note_height: 20, tree_area: Rect::default(), note_area: Rect::default(), pending_edit: None, last_input: Instant::now(), synced_once: false, want_today: false, edit_base: None, edit_area: Rect::default(), rich: None, new_attachments: vec![], imgs: Default::default(), persist_settings: false, style: Default::default(), tree_hidden: false, zen: false, sb_pos: Default::default(), sb_moved: Default::default(), tree_width: None, help_scroll: std::cell::Cell::new(0), tabs: vec![TabState::default()], active_tab: 0, closed_tabs: vec![], searcher: None, panel_return: None, marked: vec![], picker: None, clipboard: None, index_ready: true,
+            sync: SyncState::Off, sync_since: Instant::now(), sync_last_ok: None, sync_read_only: None, sync_changed: None, sync_dirty: Default::default(), sync_trigger: None, server_url, quit: false, tree_height: 20, note_height: 20, tree_area: Rect::default(), note_area: Rect::default(), pending_edit: None, last_input: Instant::now(), synced_once: false, want_today: false, edit_base: None, edit_area: Rect::default(), rich: None, new_attachments: vec![], imgs: Default::default(), persist_settings: false, style: Default::default(), tree_hidden: false, zen: false, sb_pos: Default::default(), sb_moved: Default::default(), tree_width: None, help_scroll: std::cell::Cell::new(0), tabs: vec![TabState::default()], active_tab: 0, closed_tabs: vec![], searcher: None, panel_return: None, marked: vec![], picker: None, clipboard: None, index_ready: true,
         };
         app.expanded = app.model.children.values().flatten().filter(|b| b.expanded).map(|b| b.id.clone()).collect();
         app.rebuild_rows();
@@ -677,6 +679,7 @@ impl App {
     pub fn sync_status(&self) -> (String, ratatui::style::Color) {
         use ratatui::style::Color;
         let settled = || {
+            if self.sync_read_only.is_some() { return ("read-only: update trilium-tui".to_string(), Color::Yellow); }
             if self.sync_dirty.get() { return ("unsynced".to_string(), Color::Yellow); }
             let fresh = self.sync_changed.is_some_and(|t| t.elapsed() < SYNC_GREEN);
             ("synced".to_string(), if fresh { Color::Green } else { Color::DarkGray })
@@ -698,16 +701,19 @@ impl App {
     pub fn on_sync(&mut self, msg: SyncMsg) {
         match msg {
             SyncMsg::Syncing => { self.sync = SyncState::Syncing; self.sync_since = Instant::now(); }
-            SyncMsg::Done { pulled, pushed, conflicts, overwritten } => {
+            SyncMsg::Done { pulled, pushed, conflicts, overwritten, read_only } => {
                 self.sync = SyncState::Ok;
                 self.sync_last_ok = Some(Instant::now());
                 if pulled > 0 || pushed > 0 { self.sync_changed = Some(Instant::now()); }
-                self.sync_dirty.set(false);
+                if read_only.is_none() { self.sync_dirty.set(false); }
                 self.synced_once = true;
                 if pulled > 0 { self.reload(); }
                 if self.want_today { self.open_today(); }
                 if !conflicts.is_empty() { self.report_conflicts(&conflicts); }
                 else if overwritten > 0 { self.status = format!("⚠ {overwritten} of your unsynced edit(s) were replaced by newer changes from the server; the old text is in the 'overwritten' folder next to the database"); }
+                // said once, and again when it changes (the number of held changes), not on every cycle
+                else if let Some(why) = read_only.as_ref().filter(|w| self.sync_read_only.as_ref() != Some(*w)) { self.status = format!("⚠ {why}"); }
+                self.sync_read_only = read_only;
             }
             SyncMsg::Error(e) => {
                 self.sync = SyncState::Error(e);

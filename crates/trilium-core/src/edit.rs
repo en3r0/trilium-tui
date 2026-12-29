@@ -192,12 +192,12 @@ impl Db {
         let out = if markdown {
             for c in re(&MD_IMG, r"api/images/([a-zA-Z0-9_]+)/").captures_iter(content) { found.push(FoundLink { name: "imageLink", value: c[1].into() }); }
             for c in re(&MD_INT, r"#root[a-zA-Z0-9_/]*/([a-zA-Z0-9_]+)").captures_iter(content) { found.push(FoundLink { name: "internalLink", value: c[1].into() }); }
-            for c in re(&MD_WIKI, r"\[\[([a-zA-Z0-9_]+)(?:\?[^\[\]]*)?\]\]").captures_iter(content) { found.push(FoundLink { name: "internalLink", value: c[1].into() }); }
+            for c in re(&MD_WIKI, r"\[\[(?:[a-zA-Z0-9_]+/)*([a-zA-Z0-9_]+)(?:\?[^\[\]]*)?\]\]").captures_iter(content) { found.push(FoundLink { name: "internalLink", value: c[1].into() }); }
             find_markdown_embed_links(content, &mut found);
             content.to_string()
         } else {
             for c in re(&IMG, r#"src="[^"]*api/images/([a-zA-Z0-9_]+)/"#).captures_iter(content) { found.push(FoundLink { name: "imageLink", value: c[1].into() }); }
-            for c in re(&INT, r#"href="[^"]*#root[a-zA-Z0-9_/]*/([a-zA-Z0-9_]+)/?(?:\?[^"]*)?""#).captures_iter(content) { found.push(FoundLink { name: "internalLink", value: c[1].into() }); }
+            for c in re(&INT, r#"href="[^"]*#root/(?:[a-zA-Z0-9_/]*/)?([a-zA-Z0-9_]+)/?(?:\?[^"]*)?""#).captures_iter(content) { found.push(FoundLink { name: "internalLink", value: c[1].into() }); }
             for c in re(&INC, r#"<(?:figure|section) class="include-note[^>]+data-note-id="([a-zA-Z0-9_]+)"[^>]*>"#).captures_iter(content) { found.push(FoundLink { name: "includeNoteLink", value: c[1].into() }); }
             // Content embeds of the kinds added in v0.107 (`data-trilium-embed`), attributes in any order.
             for m in re(&EMBED, r#"<section[^>]*\sdata-trilium-embed="[^>]*>"#).find_iter(content) {
@@ -244,7 +244,16 @@ impl Db {
 
     // ------------------------------------------------------------ attributes
 
+    /// [`Db::add_attribute`] for attributes that come from somewhere else (an import, a template, a `child:` label): the
+    /// reminder service's own labels are left out, as Trilium does. Returns whether it was added.
+    pub(crate) fn add_copied_attribute(&self, note_id: &str, kind: &str, name: &str, value: &str, inheritable: bool) -> Result<bool> {
+        if is_reminder_service_label(name) { return Ok(false); }
+        self.add_attribute(note_id, kind, name, value, inheritable)?;
+        Ok(true)
+    }
+
     pub fn add_attribute(&self, note_id: &str, kind: &str, name: &str, value: &str, inheritable: bool) -> Result<String> {
+        refuse_reminder_service_label(name)?;
         self.note_row(note_id).with_context(|| format!("note {note_id} doesn't exist"))?;
         let id = new_entity_id();
         let pos: i64 = self.conn.query_row("SELECT COALESCE(MAX(position),0) FROM attributes WHERE noteId=? AND isDeleted=0", [note_id], |r| r.get(0))?;
@@ -508,6 +517,7 @@ impl Db {
             st.query_map([orig], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?
         };
         for (kind, name, value, apos, inh) in attrs {
+            if is_reminder_service_label(&name) { continue; }
             let value = if kind == "relation" { mapping.get(&value).cloned().unwrap_or(value) } else { value };
             // link relations may already exist on the copy (maintained from its content)
             let dup: Option<i64> = self.conn.query_row("SELECT 1 FROM attributes WHERE noteId=? AND type=? AND name=? AND value=? AND isDeleted=0", params![new_id, kind, name, value], |r| r.get(0)).optional()?;
@@ -636,7 +646,21 @@ pub fn normalize_links(content: &str) -> String {
     static A: OnceLock<Regex> = OnceLock::new();
     static B: OnceLock<Regex> = OnceLock::new();
     let s = re(&A, r#"src="[^"]*/api/images/"#).replace_all(content, r#"src="api/images/"#);
-    re(&B, r#"href="[^"]*#root"#).replace_all(&s, r##"href="#root"##).into_owned()
+    // only a real note link: an outside address with an anchor such as `#rootCauses` keeps its host
+    re(&B, r#"href="[^"]*#root([/?"])"#).replace_all(&s, r##"href="#root${1}"##).into_owned()
+}
+
+/// `commons/builtin_attributes.ts` `isReminderServiceLabel`: the state of reminders, which only Trilium's reminder code
+/// writes (v0.109.0). Editing, copying or importing them would upset which reminders fire.
+pub fn is_reminder_service_label(name: &str) -> bool {
+    let mut n = name.trim().to_lowercase();
+    while let Some(rest) = n.strip_prefix("child:") { n = rest.to_string(); }
+    matches!(n.as_str(), "reminder:state" | "reminder:activated" | "reminder:mark")
+}
+
+pub(crate) fn refuse_reminder_service_label(name: &str) -> Result<()> {
+    if is_reminder_service_label(name) { bail!("'{}' is kept by Trilium's reminders and can't be edited here", name.trim()); }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -933,5 +957,42 @@ mod tests {
         assert!(db.duplicate_subtree(&a, &a, false).is_err());
         assert_eq!(children(&db, &a), ["B"], "nothing was created");
         assert_hashes_ok(&db);
+    }
+
+    #[test]
+    fn the_reminder_services_labels_are_not_written_or_copied() {
+        for n in ["reminder:state", " Child:child:Reminder:Mark ", "reminder:activated"] { assert!(is_reminder_service_label(n)); }
+        assert!(!is_reminder_service_label("reminder") && !is_reminder_service_label("reminder:snooze"));
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.set_state("instanceId", "local").unwrap();
+        db.conn.execute_batch("INSERT INTO notes(noteId,title,dateCreated,dateModified,utcDateCreated,utcDateModified) VALUES('root','root','x','x','x','x')").unwrap();
+        let n = db.create_note("root", "n", "text", "text/html", "").unwrap();
+        assert!(db.add_attribute(&n, "label", "reminder:state", "x", false).is_err());
+        assert!(!db.add_copied_attribute(&n, "label", "reminder:state", "x", false).unwrap());
+        assert!(db.add_copied_attribute(&n, "label", "due", "2030-01-01", false).unwrap());
+        // one that sync brought: it can be neither edited, removed nor duplicated
+        db.conn.execute("INSERT INTO attributes(attributeId,noteId,type,name,value,position,utcDateModified,isDeleted,isInheritable) VALUES('a1',?,'label','reminder:state','v',20,'x',0,0)", [&n]).unwrap();
+        assert!(db.set_attribute_value("a1", "y").is_err() && db.delete_attribute("a1").is_err());
+        let copy = db.duplicate_subtree(&n, "root", false).unwrap();
+        let names: String = db.conn.query_row("SELECT group_concat(name) FROM attributes WHERE noteId=? AND isDeleted=0", [&copy], |r| r.get(0)).unwrap();
+        assert_eq!(names, "due");
+    }
+
+
+    #[test]
+    fn outside_anchors_starting_with_root_and_path_wikilinks_are_kept() {
+        let kept = r##"<a href="https://example.com/page#rootCauses">a</a><a href="https://example.org/x#root-cause/analysis123">b</a>"##;
+        assert_eq!(normalize_links(kept), kept);
+        assert_eq!(normalize_links(r##"<a href="http://h/#root">r</a><a href="http://h/#root?x=1">q</a>"##), r##"<a href="#root">r</a><a href="#root?x=1">q</a>"##);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.set_state("instanceId", "local").unwrap();
+        db.conn.execute_batch("INSERT INTO notes(noteId,title,dateCreated,dateModified,utcDateCreated,utcDateModified) VALUES('root','root','x','x','x','x')").unwrap();
+        let t = db.create_note("root", "t", "text", "text/html", "").unwrap();
+        let m = db.create_note("root", "m", "code", "text/x-markdown", "").unwrap();
+        db.set_note_content(&m, &format!("see [[root/{t}]]")).unwrap();
+        let n: i64 = db.conn.query_row("SELECT COUNT(*) FROM attributes WHERE noteId=? AND name='internalLink' AND value=? AND isDeleted=0", [&m, &t], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
     }
 }

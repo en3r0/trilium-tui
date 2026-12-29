@@ -68,7 +68,7 @@ Trilium's protected notes work like the web app's: title, content, attachments a
 
 ## Server versions
 
-Trilium v0.106.x speaks sync protocol 39, its development branch spoke 40, and v0.107.0 and v0.108.0 speak 41. The client tries 41 and switches to the server's version when it is refused, so all of them work.
+Trilium v0.106.x speaks sync protocol 39, its development branch spoke 40, v0.107.0 and v0.108 speak 41, and v0.109.0 speaks 42. The client tries 42 and switches to the server's version when it is refused, so all of them work.
 
 ## Credits
 

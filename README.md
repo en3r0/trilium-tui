@@ -15,7 +15,7 @@ It ships two programs: `trilium-tui` (the interface) and `trilium-cli` (the same
 
 - **Instant.** Browse, search and edit against a local SQLite database. Sync happens in the background.
 - **Edit like a document, not like HTML.** Press `e` and edit formatted text right in the note pane: no tags on screen, bold/italic/code, lists, tables, links to other notes, pictures. Only the paragraph you touch is rewritten; the rest of the note is saved byte for byte. And when you want full control, edit the stored source too: `Ctrl+e` opens it in the built-in editor, `Shift+E` in your own `$EDITOR`. Nothing in a note is out of reach.
-- **Safe with real data.** Writes copy Trilium's own bookkeeping (revisions, hashes, entity changes) and were checked against real Trilium v0.106.0, v0.107.0 and v0.108.0 servers. A daily backup is made automatically, and unsaved text is kept in `lost-edits/` if a save ever fails.
+- **Safe with real data.** Writes copy Trilium's own bookkeeping (revisions, hashes, entity changes) and were checked against real Trilium v0.106.0, v0.107.0, v0.108 and v0.109.0 servers. A daily backup is made automatically, and unsaved text is kept in `lost-edits/` if a save ever fails.
 - **Trilium's search, unchanged.** `#label`, `~relation.title`, `note.title *=* x`, `orderBy`: the full query syntax.
 - **Bring your notes with you.** Import Obsidian, Notion, Anytype, Google Keep, Evernote and OPML. Export to Trilium ZIP, Markdown, OPML, Evernote, or a static website.
 - **Encrypted notes work.** Protected notes use Trilium's own encryption and stay compatible with the web app.
@@ -124,6 +124,16 @@ trilium-cli search '#todo' --json | jq '.[].title'
 
 ## What's new
 
+**2026-12-29: Trilium v0.109.0 support** (sync protocol 42, database version 249)
+
+- **Sync:** update trilium-tui before or after your server; it speaks both old and new. Older builds of trilium-tui are refused at login by a v0.109.0 server. Checked against a real v0.109.0 server, including upgrading a v0.108.1 database with an existing local copy.
+- **Notifications** sync into the local copy (there is no screen for them here). Reminders and due dates are ordinary labels (`#reminder`, `#due`) that you can set and edit as usual; whether the server then raises them was not verified.
+- **Trilium's own reminder state** (`#reminder:state`, `#reminder:activated`, `#reminder:mark`) can't be edited, and is left out of copies, imports and exports, as Trilium does.
+- **Changing the protected-notes password** (also your login password) makes a v0.109.0 server end every session; sync now logs in again by itself.
+- **One safeguard is coarser:** a v0.109.0 server no longer tells a sync client its database version, so the app opens read-only when the server's release is newer than v0.109.x. A database change within v0.109.x would not be noticed. While read-only it still pulls, but sends nothing; unsent edits wait until trilium-tui is updated. The TUI status line and `trilium-cli` (including `--sync`) say so.
+- **Protecting a note** here removes the text of notifications about it; only Trilium itself can keep that text encrypted.
+- **Also fixed:** saving a note no longer cuts the address off outside links whose anchor starts with `#root`, and Markdown `[[root/…/note]]` links keep their link record.
+
 **2026-11-30: Trilium v0.108.0 support**
 
 - **Sync:** v0.108.0 keeps sync protocol 41 and database version 242, so sync works unchanged. It was checked against a real v0.108.0 server: pull, push of every kind of change, a second fresh copy and the content hash check.
@@ -139,7 +149,9 @@ trilium-cli search '#todo' --json | jq '.[].title'
 
 **Does it replace the Trilium server?** No. It is a client, like the desktop app. Run a server if you want sync between devices.
 
-**Which Trilium versions work?** Released Trilium Next servers up to v0.108.0 (sync protocol 39 to 41). Sync, push and the content hash check were verified against v0.107.0 and v0.108.0. If a server's database is newer than what this build was tested against, the app opens read-only instead of risking your data.
+**Which Trilium versions work?** Released Trilium Next servers up to v0.109.0 (sync protocol 39 to 42). Sync, push and the content hash check were verified against v0.107.0, v0.108 and v0.109.0. A server with an unknown sync protocol is refused; a server release (or, up to v0.108, a database) newer than this build knows also makes the app read-only.
+
+**What about the new v0.109.0 features?** Notifications sync but have no screen here. The new code-block options (line numbers, word wrap, read-only and so on) and the Task List collection are **untested**. Back up your Trilium data before upgrading a server to v0.109.0: earlier versions can't open the database afterwards.
 
 **What about the new v0.107.0 features?** The new text-note features (editable embedded notes, live excerpts, block references, multicolumn layouts, embedded drawings and attachments, merged table cells) are **untested** in trilium-tui. They should sync like any other note, and the in-place editor is designed to open notes it cannot round-trip as source rather than rewrite them, but neither has been tried on these features, and how they look in the reading view and how the editor treats them has not been checked. Edit such notes in Trilium itself until this is verified. Links that embedded notes and bookmarks create are kept up to date the same way Trilium does it.
 

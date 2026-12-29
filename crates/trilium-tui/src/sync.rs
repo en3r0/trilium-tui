@@ -5,7 +5,7 @@ use trilium_core::{db::Db, sync::SyncClient};
 
 pub enum SyncMsg {
     Syncing,
-    Done { pulled: u32, pushed: usize, conflicts: Vec<(String, String)>, overwritten: usize },
+    Done { pulled: u32, pushed: usize, conflicts: Vec<(String, String)>, overwritten: usize, read_only: Option<String> },
     Error(String),
     /// the text-search index has been built; searches may use it
     IndexReady,
@@ -13,12 +13,12 @@ pub enum SyncMsg {
 
 const INTERVAL: Duration = Duration::from_secs(60);
 
-fn cycle(path: &PathBuf, url: &str) -> anyhow::Result<(u32, usize, Vec<(String, String)>, usize)> {
+fn cycle(path: &PathBuf, url: &str) -> anyhow::Result<SyncMsg> {
     let mut db = Db::open(path)?;
     let secret = db.state("documentSecret")?.ok_or_else(|| anyhow::anyhow!("no sync secret: run `trilium-cli sync <url>` once"))?;
     let mut client = SyncClient::new(url, &db.instance_id()?)?;
     let out = client.sync(&mut db, &secret, |_, _| {})?;
-    Ok((out.stats.applied, out.pushed, out.stats.conflicts, out.stats.overwritten.len()))
+    Ok(SyncMsg::Done { pulled: out.stats.applied, pushed: out.pushed, conflicts: out.stats.conflicts, overwritten: out.stats.overwritten.len(), read_only: out.read_only })
 }
 
 /// Returns a sender; sending `()` triggers an immediate sync.
@@ -32,7 +32,7 @@ pub fn spawn(path: PathBuf, url: String, tx: Sender<SyncMsg>) -> Sender<()> {
                 Err(anyhow::anyhow!("sync worker panicked (will retry): {why}"))
             });
         let msg = match ran {
-            Ok((pulled, pushed, conflicts, overwritten)) => SyncMsg::Done { pulled, pushed, conflicts, overwritten },
+            Ok(done) => done,
             Err(e) => SyncMsg::Error(format!("{e:#}")),
         };
         if tx.send(msg).is_err() { return; } // UI gone

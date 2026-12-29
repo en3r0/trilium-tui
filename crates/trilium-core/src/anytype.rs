@@ -585,7 +585,7 @@ impl Db {
                 None => { self.insert_note_with_id(&note_id, &parent, &page.title, "text", "text/html", "", None, None)?; }
             }
             stats.notes += 1;
-            for (n, v) in &page.props { self.add_attribute(&note_id, "label", n, v, false)?; stats.attributes += 1; }
+            for (n, v) in &page.props { if self.add_copied_attribute(&note_id, "label", n, v, false)? { stats.attributes += 1; } }
             // file-property files first (reference links prepended), then the body's inline files
             let mut file_links = String::new();
             for fid in &page.file_refs {

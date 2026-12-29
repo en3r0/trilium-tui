@@ -49,6 +49,12 @@ pub fn hashed_properties(entity: &str) -> Option<&'static [&'static str]> {
             "dateCreated", "utcDateLastEdited", "utcDateCreated", "utcDateModified", "blobId",
         ],
         "options" => &["name", "value"],
+        "notifications" => &[
+            "notificationId", "id", "raisedAt", "tag", "noteId", "category", "type", "attentionLevel", "isSensitive", "producer", "content",
+        ],
+        "notification_marks" => &["markId", "notificationId", "kind"],
+        "notification_private_texts" => &["notificationId", "content"],
+        "notification_channel_records" => &["recordId", "channelId", "kind", "content"],
         _ => return None,
     })
 }
@@ -59,7 +65,7 @@ pub fn entity_hash(entity: &str, row: &Value, is_deleted: bool, missing: Missing
     let mut s = String::new();
     for p in props {
         s.push('|');
-        if matches!(*p, "isProtected" | "isInheritable") {
+        if matches!(*p, "isProtected" | "isInheritable" | "isSensitive") {
             // entity classes coerce these with `!!x`, so they hash as "true"/"false", not 0/1
             let truthy = match row.get(*p) {
                 Some(Value::Bool(b)) => *b,

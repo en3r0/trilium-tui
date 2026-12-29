@@ -408,8 +408,7 @@ impl Db {
             stats.notes += 1;
             for (n, v) in map_frontmatter(&fm.data, &types) {
                 if n.is_empty() { continue; }
-                self.add_attribute(&id, "label", &n, &v, false)?;
-                stats.attributes += 1;
+                if self.add_copied_attribute(&id, "label", &n, &v, false)? { stats.attributes += 1; }
             }
             let html = self.apply_attachments(&id, &html, &index, &mut consumed, &mut stats)?;
             created.push((id, vn.path.clone(), html));

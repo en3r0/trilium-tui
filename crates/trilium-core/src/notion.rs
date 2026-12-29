@@ -764,7 +764,7 @@ impl Db {
                         }
                     }
                     Some(_) => {}
-                    None => { self.add_attribute(&id, "label", &to_attribute_name(&p.name), &p.value, false)?; stats.attributes += 1; }
+                    None => { if self.add_copied_attribute(&id, "label", &to_attribute_name(&p.name), &p.value, false)? { stats.attributes += 1; } }
                 }
             }
             let body = format!("{file_links}{}", page.content);
@@ -787,7 +787,7 @@ impl Db {
             self.store_imported_html(id, &body, dates.as_ref().map(|(c, m)| (c.as_str(), m.as_str())))?;
             for p in page.props.iter().filter(|p| p.kind == Some("relation")) {
                 if let Some((target, _)) = target_by_id.get(&p.value) {
-                    self.add_attribute(id, "relation", &to_attribute_name(&p.name), target, false)?;
+                    self.add_copied_attribute(id, "relation", &to_attribute_name(&p.name), target, false)?;
                     stats.attributes += 1;
                 }
             }

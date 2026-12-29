@@ -137,7 +137,7 @@ impl Db {
                 let t: Option<String> = self.conn.query_row("SELECT type FROM notes WHERE noteId=? AND isDeleted=0", [&value], |r| r.get(0)).optional()?;
                 if t.as_deref().is_some_and(|t| t != child_type) { continue; }
             }
-            self.add_attribute(child, &kind, stripped, &value, inheritable)?;
+            self.add_copied_attribute(child, &kind, stripped, &value, inheritable)?;
             if kind == "relation" && stripped == "template" { self.apply_template(child, &value)?; }
         }
         Ok(())
@@ -186,7 +186,7 @@ impl Db {
             if protected != 0 && !self.note_protected(&new_id)? { self.protect_note(&new_id, true, false)?; }
             for (kind, name, value, _p, inh) in self.own_attributes(&kid)? {
                 if name == "template" && kind == "relation" { continue; }
-                self.add_attribute(&new_id, &kind, &name, &value, inh)?;
+                self.add_copied_attribute(&new_id, &kind, &name, &value, inh)?;
             }
             self.duplicate_children(&kid, &new_id, depth + 1)?;
         }

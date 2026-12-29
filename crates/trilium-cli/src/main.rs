@@ -279,6 +279,10 @@ fn sync_now(path: &PathBuf) -> Result<()> {
     let secret = db.state("documentSecret")?.context("no sync secret; run `trilium-cli sync <url>` first")?;
     let mut c = SyncClient::new(&url, &db.instance_id()?)?;
     let out = c.sync(&mut db, &secret, |_, _| {})?;
+    if let Some(why) = &out.read_only {
+        eprintln!("warning: {why}; nothing was sent");
+        return Ok(());
+    }
     eprintln!("synced (pushed {}, {} sectors checked{})", out.pushed, out.sectors_checked,
         if out.repaired > 0 { format!(", {} repaired", out.repaired) } else { String::new() });
     Ok(())
@@ -569,7 +573,10 @@ fn sync_full(url_arg: Option<&str>, path: &PathBuf) -> Result<()> {
     if !out.stats.overwritten.is_empty() { eprintln!("  your replaced edits were saved in the 'overwritten' folder next to {}", path.display()); }
     eprintln!("pushed {} changes", out.pushed);
     if out.repaired > 0 { eprintln!("{} hash sector(s) differed and were re-synced", out.repaired); }
-    println!("content hash check PASSED ({} sectors)", out.sectors_checked);
+    match &out.read_only {
+        Some(why) => println!("warning: {why}; nothing was sent and no content check ran"),
+        None => println!("content hash check PASSED ({} sectors)", out.sectors_checked),
+    }
     Ok(())
 }
 

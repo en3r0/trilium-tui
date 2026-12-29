@@ -232,7 +232,7 @@ impl Exporter<'_> {
             let mut st = db.conn.prepare("SELECT type,name,value,isInheritable,position FROM attributes WHERE noteId=? AND isDeleted=0 ORDER BY position")?;
             st.query_map([note_id], |r| Ok(AttrMeta { note_id: None, kind: r.get(0)?, name: r.get(1)?, value: r.get(2)?, is_inheritable: Some(r.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0), position: Some(r.get(4)?) }))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter().filter(|a| !(a.kind == "relation" && (a.name == "internalLink" || a.name == "imageLink"))).collect()
+                .into_iter().filter(|a| !(a.kind == "relation" && (a.name == "internalLink" || a.name == "imageLink")) && !crate::edit::is_reminder_service_label(&a.name)).collect()
         };
         let idx = self.arena.len();
         self.arena.push(EMeta { note_id: note_id.into(), note_path: path.clone(), is_clone: false, title, position, prefix, expanded, ntype: ntype.clone(), mime: mime.clone(),
@@ -695,6 +695,7 @@ impl Importer<'_> {
             if a.kind == "label-definition" { a.kind = "label".into(); a.name = format!("label:{}", a.name); }
             else if a.kind == "relation-definition" { a.kind = "label".into(); a.name = format!("relation:{}", a.name); }
             if a.kind != "label" && a.kind != "relation" { continue; }
+            if crate::edit::is_reminder_service_label(&a.name) { continue; }
             if a.kind == "relation" && ["internalLink", "imageLink", "relationMapLink", "includeNoteLink"].contains(&a.name.as_str()) { continue; }
             self.attributes.push((id.clone(), a));
         }
@@ -936,7 +937,7 @@ fn make_dir_note(imp: &mut Importer, dir_notes: &mut HashMap<String, String>, fi
         None => ("text".into(), "text/html".into(), String::new()),
     };
     db.insert_note_with_id(&id, &parent, &title, &ntype, &mime, &content, None, None)?;
-    for (n, v) in labels { db.add_attribute(&id, "label", &n, &v, false)?; imp.stats.attributes += 1; }
+    for (n, v) in labels { if db.add_copied_attribute(&id, "label", &n, &v, false)? { imp.stats.attributes += 1; } }
     if ntype == "text" && !content.is_empty() { if let Some(f) = files_by_stem.get(d) { imp.text_notes.push((id.clone(), f.path.clone())); } }
     imp.id_map.insert(format!("dir:{d}"), id.clone());
     imp.parents_touched.insert(parent);
@@ -957,7 +958,7 @@ fn make_file_note(imp: &mut Importer, f: &Entry, parent: &str, single: bool) -> 
         let content = if c.ntype == "text" { imp.process_text(&c.content, &ext_title, &f.path, None) } else { c.content.clone() };
         db.insert_note_with_id(&id, parent, &ext_title, c.ntype, &c.mime, &content, None, None)?;
         if c.ntype == "text" { imp.text_notes.push((id.clone(), f.path.clone())); }
-        for (n, v) in c.labels { db.add_attribute(&id, "label", &n, &v, false)?; imp.stats.attributes += 1; }
+        for (n, v) in c.labels { if db.add_copied_attribute(&id, "label", &n, &v, false)? { imp.stats.attributes += 1; } }
     } else if ntype == "image" || ntype == "file" || crate::fileconv::decode_text(&f.data).is_none() {
         let ntype = if ntype == "image" { "image" } else { "file" };
         db.insert_note_with_id(&id, parent, &name, ntype, &mime, "", None, None)?;

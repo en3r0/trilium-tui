@@ -47,7 +47,7 @@ body:
     attributes:
       label: Trilium server version (or "local only")
       description: Settings > About in the Trilium web app. Say "local only" if you don't sync.
-      placeholder: v0.108.0
+      placeholder: v0.109.0
     validations:
       required: true
   - type: input

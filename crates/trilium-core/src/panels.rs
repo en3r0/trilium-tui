@@ -134,13 +134,20 @@ impl Db {
         Ok(out)
     }
 
+    fn refuse_reminder_attribute(&self, attr_id: &str) -> Result<()> {
+        let name: Option<String> = self.conn.query_row("SELECT name FROM attributes WHERE attributeId=?", [attr_id], |r| r.get(0)).optional()?;
+        name.map_or(Ok(()), |n| crate::edit::refuse_reminder_service_label(&n))
+    }
+
     pub fn delete_attribute(&self, attr_id: &str) -> Result<()> {
+        self.refuse_reminder_attribute(attr_id)?;
         let tx = self.begin()?;
         self.mark_deleted("attributes", "attributeId", attr_id, None)?;
         tx.commit()
     }
 
     pub fn set_attribute_value(&self, attr_id: &str, value: &str) -> Result<()> {
+        self.refuse_reminder_attribute(attr_id)?;
         let tx = self.begin()?;
         let n = self.conn.execute("UPDATE attributes SET value=?, utcDateModified=? WHERE attributeId=? AND isDeleted=0", params![value, now_utc(), attr_id])?;
         if n == 0 { bail!("attribute not found"); }

@@ -211,8 +211,7 @@ impl Db {
         stats.notes += 1;
         for (name, value) in &n.attributes {
             if name.is_empty() { continue; }
-            self.add_attribute(&id, "label", name, value, false)?;
-            stats.attributes += 1;
+            if self.add_copied_attribute(&id, "label", name, value, false)? { stats.attributes += 1; }
         }
         let created = n.created.clone().unwrap_or_else(now_utc);
         let modified = n.updated.clone().unwrap_or_else(|| created.clone());

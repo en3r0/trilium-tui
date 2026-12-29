@@ -9,12 +9,24 @@ use std::{collections::BTreeMap, path::Path};
 
 const SCHEMA: &str = include_str!("schema.sql");
 /// Highest Trilium database version (migration number) this build has been verified against.
-pub const KNOWN_DB_VERSION: i64 = 242;
+pub const KNOWN_DB_VERSION: i64 = 249;
+/// Newest Trilium release line (major, minor) verified. Only consulted for servers from v0.109.0, which do not tell a
+/// sync client their database version.
+const KNOWN_APP_VERSION: (u64, u64) = (0, 109);
+/// The synced tables of Trilium's notifications (v0.109.0), with its own statements. Run on every open, since a
+/// replica made by an older build lacks them.
+const NOTIFICATION_SCHEMA: &str = include_str!("notifications.sql");
+/// Length of a notification's ID, which the IDs of its marks and private text start with.
+const NOTIFICATION_ID_LEN: usize = 21;
+/// `commons`: the fixed ID of the empty blob.
+const EMPTY_BLOB_ID: &str = "z4PhNX7vuL3xVChQ1m2A";
 /// Tables a sync change may touch (also guards the dynamic SQL below).
 const ENTITY_TABLES: &[(&str, &str)] = &[
     ("notes", "noteId"), ("branches", "branchId"), ("attributes", "attributeId"),
     ("attachments", "attachmentId"), ("revisions", "revisionId"), ("blobs", "blobId"),
     ("options", "name"), ("etapi_tokens", "etapiTokenId"),
+    ("notifications", "notificationId"), ("notification_marks", "markId"),
+    ("notification_private_texts", "notificationId"), ("notification_channel_records", "recordId"),
 ];
 
 pub fn primary_key(entity: &str) -> Option<&'static str> {
@@ -98,6 +110,7 @@ impl Db {
             let empty: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))?;
             if empty == 0 { conn.execute_batch(SCHEMA)?; }
         }
+        conn.execute_batch(NOTIFICATION_SCHEMA)?;
         // Our own bookkeeping; Trilium ignores unknown tables.
         conn.execute_batch("CREATE TABLE IF NOT EXISTS tui_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
         Ok(Self { conn, depth: std::cell::Cell::new(0), data_key: Default::default() })
@@ -114,6 +127,14 @@ impl Db {
         let v = self.server_db_version();
         if v > KNOWN_DB_VERSION {
             bail!("the server's Trilium database (version {v}) is newer than this build supports ({KNOWN_DB_VERSION}); read-only until trilium-tui is updated");
+        }
+        // an unknown version ("" or unreadable) does not lock: a proxy may hide it, and the sync protocol is still checked
+        let app = self.state("serverAppVersion")?.unwrap_or_default();
+        let mut parts = app.split('.').map(|p| p.parse::<u64>().ok());
+        if let (Some(Some(major)), Some(Some(minor))) = (parts.next(), parts.next()) {
+            if (major, minor) > KNOWN_APP_VERSION {
+                bail!("the server's Trilium (v{major}.{minor}) is newer than this build supports; read-only until trilium-tui is updated");
+            }
         }
         Ok(())
     }
@@ -166,6 +187,12 @@ impl Db {
 
     pub(crate) fn begin(&self) -> Result<Tx<'_>> {
         self.ensure_writable()?;
+        self.begin_mirroring()
+    }
+
+    /// [`Db::begin`] without the read-only guard, only for upkeep that repeats what the server already did to its own
+    /// database (a pull must be able to finish on a replica that is read-only).
+    pub(crate) fn begin_mirroring(&self) -> Result<Tx<'_>> {
         let d = self.depth.get() + 1;
         // the outermost transaction takes the write lock up front (waiting out the sync thread's commit via busy_timeout)
         // instead of failing instantly with SQLITE_BUSY when it upgrades from a read
@@ -189,30 +216,55 @@ impl Db {
         let local_instance = self.state("instanceId")?.unwrap_or_default();
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut stats = ApplyStats::default();
+        let now = crate::write::now_utc();
         for rec in records {
             let ec = &rec["entityChange"];
             let name = ec["entityName"].as_str().context("entityName")?;
             let id = ec["entityId"].as_str().context("entityId")?;
             let change_id = ec["changeId"].as_str();
             // old servers have entries with an empty changeId (thousands of them in long-lived databases): they are not unique, so never a duplicate marker
+            // A change ID belongs to one change of one entity, so an applied change is on that entity's row.
             if let Some(cid) = change_id.filter(|c| !c.is_empty()) {
-                let seen: Option<i64> = tx.query_row("SELECT 1 FROM entity_changes WHERE changeId=?", [cid], |r| r.get(0)).optional()?;
+                let seen: Option<i64> = tx.query_row("SELECT 1 FROM entity_changes WHERE entityName=? AND entityId=? AND changeId=?", [name, id, cid], |r| r.get(0)).optional()?;
                 if seen.is_some() { stats.skipped_known += 1; continue; }
             }
             let local: Option<String> = tx.query_row(
                 "SELECT utcDateChanged FROM entity_changes WHERE entityName=? AND entityId=?",
                 [name, id], |r| r.get(0)).optional()?;
-            let remote_date = ec["utcDateChanged"].as_str().unwrap_or("");
+            // a change dated ahead was written while a clock ran fast: it counts as written now, and ours then loses
+            let remote_date = ec["utcDateChanged"].as_str().unwrap_or("").min(now.as_str());
+            let erased = as_int(&ec["isErased"]) == 1;
+            // the erasure of a notification is final, whatever the dates
+            let mut erasure_wins = false;
+            if name == "notifications" {
+                let ours: Option<i64> = tx.query_row("SELECT isErased FROM entity_changes WHERE entityName=? AND entityId=?", [name, id], |r| r.get(0)).optional()?;
+                if ours == Some(1) && !erased {
+                    requeue_entity_change(&tx, &local_instance, name, id)?;
+                    continue;
+                }
+                erasure_wins = ours == Some(0) && erased;
+            }
+            // what belongs to an erased notification is not stored
+            if matches!(name, "notification_marks" | "notification_private_texts") {
+                let owner: String = id.chars().take(NOTIFICATION_ID_LEN).collect();
+                let gone: Option<i64> = tx.query_row("SELECT 1 FROM entity_changes WHERE entityName='notifications' AND entityId=? AND isErased=1", [&owner], |r| r.get(0)).optional()?;
+                if gone.is_some() { stats.skipped_known += 1; continue; }
+            }
+            // a peer that hasn't downloaded a large blob yet sends it empty: that must not replace our content
+            if name == "blobs" && !erased && id != EMPTY_BLOB_ID && rec["entity"]["content"].as_str() == Some("") {
+                let held: Option<i64> = tx.query_row("SELECT 1 FROM blobs WHERE blobId=? AND LENGTH(content)>0", [id], |r| r.get(0)).optional()?;
+                if held.is_some() { stats.skipped_known += 1; continue; }
+            }
             // is our current version an edit the server has not seen yet, and does it differ from the remote one?
             let unpushed_local = if local.is_some() && name != "note_reordering" {
                 let last_pushed: i64 = tx.query_row("SELECT value FROM tui_state WHERE key='lastSyncedPush'", [], |r| r.get::<_, String>(0)).optional()?.and_then(|s| s.parse().ok()).unwrap_or(0);
                 let (our_id, our_hash, our_instance): (i64, String, String) = tx.query_row(
                     "SELECT id,hash,instanceId FROM entity_changes WHERE entityName=? AND entityId=?", [name, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                our_instance != source_instance && our_id > last_pushed && our_hash != ec["hash"].as_str().unwrap_or("")
+                our_instance == local_instance && our_id > last_pushed && our_hash != ec["hash"].as_str().unwrap_or("")
             } else { false };
             // last writer wins; equal timestamps take the remote (sync_update.ts: `localECIsOlderOrSameAsRemote` needs both
             // dates to be non-empty). A note_reordering is always applied, whatever the dates (updateNoteReordering).
-            let remote_older_or_same = local.as_deref().is_some_and(|l| !l.is_empty() && !remote_date.is_empty() && l <= remote_date);
+            let remote_older_or_same = erasure_wins || local.as_deref().is_some_and(|l| (l > now.as_str() && !unpushed_local) || (!l.is_empty() && !remote_date.is_empty() && l <= remote_date));
             if name != "note_reordering" && local.is_some() && !remote_older_or_same {
                 stats.local_newer += 1;
                 if unpushed_local { stats.conflicts.push((name.to_string(), id.to_string())); }
@@ -247,9 +299,10 @@ impl Db {
                 let Some(&(table, pk)) = ENTITY_TABLES.iter().find(|(t, _)| *t == name) else { stats.skipped_known += 1; continue };
                 if ec["isErased"].as_i64() == Some(1) || ec["isErased"].as_bool() == Some(true) {
                     let in_use = table == "blobs" && ["notes", "attachments", "revisions"].iter().any(|t| tx.query_row(&format!("SELECT 1 FROM {t} WHERE blobId=? LIMIT 1"), [id], |r| r.get::<_, i64>(0)).optional().ok().flatten().is_some());
-                    // sync_update.ts eraseEntity: only these six are ever erased (options / tokens: logged and left alone)
-                    let erasable = ["notes", "branches", "attributes", "revisions", "attachments", "blobs"].contains(&table);
+                    // sync_update.ts eraseEntity: only these are ever erased (options / tokens: logged and left alone)
+                    let erasable = ["notes", "branches", "attributes", "revisions", "attachments", "blobs", "notifications"].contains(&table);
                     if erasable && !in_use { tx.execute(&format!("DELETE FROM {table} WHERE {pk}=?"), [id])?; }
+                    if table == "notifications" { delete_notification_parts(&tx, id)?; }
                     stats.erased += 1;
                 } else if let Some(row) = rec.get("entity").and_then(Value::as_object) {
                     // one malformed record must not block the rest of the batch (and every retry): leave it out and report it
@@ -266,7 +319,8 @@ impl Db {
                  VALUES(?,?,?,?,?,?,?,?,?)",
                 params![name, id, ec["hash"].as_str().unwrap_or(""), as_int(&ec["isErased"]),
                     change_id.unwrap_or(""), ec["componentId"].as_str().unwrap_or("NA"), source_instance,
-                    as_int(&ec["isSynced"]), remote_date],
+                    // what a peer sends is synced, whatever it says: a local-only mark would leave it out of the hash check
+                    1, remote_date],
             )?;
             stats.applied += 1;
         }
@@ -420,6 +474,16 @@ impl Db {
     }
 }
 
+/// notifications/store.ts `deleteParts`.
+fn delete_notification_parts(conn: &Connection, notification_id: &str) -> Result<()> {
+    for (table, pk) in [("notification_marks", "markId"), ("notification_private_texts", "notificationId")] {
+        let pattern = [notification_id];
+        conn.execute(&format!("DELETE FROM entity_changes WHERE entityName='{table}' AND entityId IN (SELECT {pk} FROM {table} WHERE notificationId=?)"), pattern)?;
+        conn.execute(&format!("DELETE FROM {table} WHERE notificationId=?"), pattern)?;
+    }
+    Ok(())
+}
+
 fn as_int(v: &Value) -> i64 {
     match v { Value::Bool(b) => *b as i64, Value::Number(n) => n.as_i64().unwrap_or(0), _ => 0 }
 }
@@ -571,18 +635,18 @@ mod safety_tests {
     fn a_newer_local_entry_that_differs_is_queued_for_the_server_again() {
         // sync_update.ts: putEntityChangeForOtherInstances, new changeId and our own instance so that push sends it
         let (_d, mut db, _p) = db();
-        db.apply_changes("server", &[note_rec("n1", "h-new", "2031-01-01 00:00:00.000Z", "c-new")]).unwrap();
+        db.apply_changes("server", &[note_rec("n1", "h-new", "2021-01-01 00:00:00.000Z", "c-new")]).unwrap();
         let (id0, change0, inst0, _) = ec_row(&db, "notes", "n1");
         assert_eq!(inst0, "server");
         // an older, different version arrives (server restored from a backup)
-        let st = db.apply_changes("server", &[note_rec("n1", "h-old", "2030-01-01 00:00:00.000Z", "c-old")]).unwrap();
+        let st = db.apply_changes("server", &[note_rec("n1", "h-old", "2020-01-01 00:00:00.000Z", "c-old")]).unwrap();
         assert_eq!((st.applied, st.local_newer), (0, 1));
         let (id1, change1, inst1, hash1) = ec_row(&db, "notes", "n1");
         assert_eq!((inst1.as_str(), hash1.as_str()), ("local", "h-new"), "ours stays, stamped with our instance");
         assert_ne!(change1, change0);
         assert!(id1 > id0, "a new id, after lastSyncedPush");
         // the same hash on both sides needs no re-announcement
-        db.apply_changes("server", &[note_rec("n1", "h-new", "2030-01-01 00:00:00.000Z", "c-same")]).unwrap();
+        db.apply_changes("server", &[note_rec("n1", "h-new", "2020-01-01 00:00:00.000Z", "c-same")]).unwrap();
         assert_eq!(ec_row(&db, "notes", "n1").0, id1);
     }
 
@@ -748,5 +812,88 @@ mod safety_tests {
         let rec = json!({"entityChange": {"entityName": "blobs", "entityId": blob, "changeId": "erase-1", "hash": "", "isErased": 1, "componentId": "x", "isSynced": 1, "utcDateChanged": "2099-01-01 00:00:00.000Z"}});
         db.apply_changes("server", &[rec]).unwrap();
         assert_eq!(db.note_content(&n).unwrap().unwrap(), "<p>keep</p>");
+    }
+
+    fn rec(name: &str, id: &str, date: &str, change: &str, erased: i64, entity: Value) -> Value {
+        json!({"entityChange": {"entityName": name, "entityId": id, "hash": change, "isErased": erased, "changeId": change,
+            "componentId": "x", "instanceId": "server", "isSynced": 1, "utcDateChanged": date}, "entity": entity})
+    }
+
+    #[test]
+    fn notifications_are_stored_and_their_erasure_is_final() {
+        let (_d, mut db, _p) = db();
+        let n = "abcdefghijkl123456789";
+        assert_eq!(n.len(), NOTIFICATION_ID_LEN);
+        let row = json!({"notificationId": n, "id": "i", "raisedAt": "r", "tag": null, "noteId": null, "category": "c", "type": "t",
+            "attentionLevel": "a", "isSensitive": 0, "producer": "p", "content": "{}", "utcDateCreated": "d", "utcDateModified": "d"});
+        let mark = format!("{n}s");
+        let mark_row = json!({"markId": mark, "notificationId": n, "kind": "seen", "utcDateCreated": "d"});
+        let st = db.apply_changes("server", &[
+            rec("notifications", n, "2020-01-01 00:00:00.000Z", "c1", 0, row.clone()),
+            rec("notification_marks", &mark, "2020-01-01 00:00:00.000Z", "c2", 0, mark_row.clone()),
+        ]).unwrap();
+        assert_eq!((st.applied, st.conflicts.len()), (2, 0));
+        // an erasure dated before our row still wins, and takes the mark with it
+        db.apply_changes("server", &[rec("notifications", n, "2019-01-01 00:00:00.000Z", "c3", 1, Value::Null)]).unwrap();
+        let count = |sql: &str| db.conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM notifications"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM notification_marks"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM entity_changes WHERE entityName='notification_marks'"), 0);
+        // neither a later write nor a later mark brings it back
+        db.apply_changes("server", &[
+            rec("notifications", n, "2021-01-01 00:00:00.000Z", "c4", 0, row),
+            rec("notification_marks", &mark, "2021-01-01 00:00:00.000Z", "c5", 0, mark_row),
+        ]).unwrap();
+        assert_eq!(db.conn.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(db.conn.query_row("SELECT COUNT(*) FROM notification_marks", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_older_replica_gets_the_notification_tables_on_open() {
+        let (_d, db, p) = db();
+        db.conn.execute_batch("DROP TABLE notifications").unwrap();
+        drop(db);
+        let db = Db::open(&p).unwrap();
+        db.conn.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get::<_, i64>(0)).unwrap();
+    }
+
+    #[test]
+    fn a_local_entry_dated_ahead_loses() {
+        let (_d, mut db, _p) = db();
+        db.apply_changes("server", &[note_rec("n1", "a", "2020-01-01 00:00:00.000Z", "c1")]).unwrap();
+        db.conn.execute("UPDATE entity_changes SET utcDateChanged='2999-01-01 00:00:00.000Z' WHERE entityId='n1'", []).unwrap();
+        let st = db.apply_changes("server", &[note_rec("n1", "b", "2020-06-01 00:00:00.000Z", "c2")]).unwrap();
+        assert_eq!(st.applied, 1);
+    }
+
+    #[test]
+    fn an_empty_stub_does_not_replace_a_blob_we_hold() {
+        let (_d, mut db, _p) = db();
+        let blob = |content: &str| json!({"blobId": "b1", "content": content, "dateModified": "d", "utcDateModified": "d"});
+        db.apply_changes("server", &[rec("blobs", "b1", "2020-01-01 00:00:00.000Z", "c1", 0, blob("aGk="))]).unwrap();
+        db.apply_changes("server", &[rec("blobs", "b1", "2021-01-01 00:00:00.000Z", "c2", 0, blob(""))]).unwrap();
+        assert_eq!(db.conn.query_row("SELECT LENGTH(content) FROM blobs WHERE blobId='b1'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+
+    #[test]
+    fn an_unpushed_edit_dated_ahead_is_kept_and_sent() {
+        // made offline on a fast clock: we pull before we push, so the server has not yet had the chance to clamp its date
+        let (_d, mut db, _p) = db();
+        let n = db.create_note("root", "mine", "text", "text/html", "").unwrap();
+        db.conn.execute("UPDATE entity_changes SET utcDateChanged='2999-01-01 00:00:00.000Z' WHERE entityId=?", [&n]).unwrap();
+        let st = db.apply_changes("server", &[note_rec(&n, "theirs", "2020-01-01 00:00:00.000Z", "c-theirs")]).unwrap();
+        assert_eq!((st.applied, st.local_newer), (0, 1));
+        let title: String = db.conn.query_row("SELECT title FROM notes WHERE noteId=?", [&n], |r| r.get(0)).unwrap();
+        assert_eq!(title, "mine");
+    }
+
+    #[test]
+    fn a_newer_server_release_makes_the_replica_read_only() {
+        let (_d, db, _p) = db();
+        for (v, ok) in [("0.110.0", false), ("1.0.0", false), ("0.109.3", true), ("", true), ("junk", true)] {
+            db.set_state("serverAppVersion", v).unwrap();
+            assert_eq!(db.ensure_writable().is_ok(), ok, "{v}");
+        }
     }
 }
